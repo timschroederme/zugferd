@@ -8,7 +8,7 @@ if os.path.isdir(_venv) and os.path.realpath(sys.prefix) != os.path.realpath(_ve
     os.execv(_py, [_py, *sys.argv])
 
 """
-ZUGFeRD-/Factur-X-Hybridrechnung aus einer Word-Rechnung erzeugen.
+ZUGFeRD-/Factur-X-Hybridrechnung baus einer Word-Rechnung erzeugen.
 
 Aufruf:
   python3 zugferd_embed.py rechnung          (Endung .docx kann entfallen; --docx rechnung.docx geht weiterhin)

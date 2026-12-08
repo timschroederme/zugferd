@@ -152,19 +152,27 @@ def build_cii_xml(data: dict) -> bytes:
         err.append("Bei Reverse Charge bzw. innergemeinschaftlicher Lieferung muss die USt-IdNr. des "
                    "Leistungsempfängers (BG-7/BT-48) in der Rechnung stehen, z. B. "
                    "'USt-IdNr. des Leistungsempfängers: ATU12345678' (Regeln BR-AE-02 / BR-IC-02)")
-    # USt-IdNr. des Rechnungsstellers ist Pflicht (Regel BR-CO-26: Verkäufer muss maschinell
-    # identifizierbar sein; die Steuernummer BT-32 genügt dafür nicht).
+    # Steuerangabe des Rechnungsstellers: USt-IdNr. (BT-31) oder Steuernummer (BT-32), § 14 Abs. 4 Nr. 2 UStG.
+    # Ohne USt-IdNr. dient die Steuernummer zusätzlich als Verkäuferkennung (BT-29), damit Regel BR-CO-26
+    # erfüllt ist. Reverse Charge (AE) und innergemeinschaftliche Lieferung (K) verlangen die USt-IdNr.
     vat_id = str(seller.get("BT-31") or "").replace(" ", "").upper()
-    if not vat_id:
-        err.append("USt-IdNr. des Rechnungsstellers (BG-4/BT-31) fehlt. Bitte im Briefkopf der Word-Vorlage "
-                   "angeben ('USt-IdNr.: DE…') "
-                   "(Regel BR-CO-26)")
-    elif not re.fullmatch(r"[A-Z]{2}[0-9A-Z+*.]{2,13}", vat_id) or \
-            (vat_id.startswith("DE") and not re.fullmatch(r"DE\d{9}", vat_id)):
+    cats = {c for c, _ in groups}
+    if vat_id and (not re.fullmatch(r"[A-Z]{2}[0-9A-Z+*.]{2,13}", vat_id) or
+                   (vat_id.startswith("DE") and not re.fullmatch(r"DE\d{9}", vat_id))):
         err.append(f"USt-IdNr. des Rechnungsstellers (BG-4/BT-31) hat ein ungültiges Format: {seller['BT-31']!r} "
                    "(erwartet z. B. DE123456789)")
-    else:
+    elif vat_id:
         seller["BT-31"] = vat_id
+    elif cats & {"AE", "K"}:
+        err.append("Bei Reverse Charge bzw. innergemeinschaftlicher Lieferung ist die USt-IdNr. des "
+                   "Rechnungsstellers (BG-4/BT-31) Pflicht. Bitte im Briefkopf der Word-Vorlage angeben "
+                   "('USt-IdNr.: DE…') (Regeln BR-AE-02 / BR-IC-02)")
+    elif not seller.get("BT-32"):
+        err.append("Weder USt-IdNr. (BT-31) noch Steuernummer (BT-32) des Rechnungsstellers gefunden. Bitte eine "
+                   "davon im Briefkopf der Word-Vorlage angeben ('USt-IdNr.: DE…' oder 'Steuer-Nr.: …') "
+                   "(§ 14 Abs. 4 Nr. 2 UStG)")
+    elif not seller.get("BT-29"):
+        seller["BT-29"] = seller["BT-32"]          # Verkäuferkennung für BR-CO-26
     if any(c == "O" for c, _ in groups):
         # BR-O-02: bei 'nicht steuerbar' keine USt-IdNr. von Verkäufer/Käufer im XML.
         # BR-CO-26 verlangt dann eine andere Verkäuferkennung (BT-29): die Steuernummer.

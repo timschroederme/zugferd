@@ -131,7 +131,7 @@ Das Auslesen beruht auf typischen Formulierungen und Layouts deutscher und engli
 | Zahlungsbedingung | `Zahlbar innerhalb von 30 Tagen`, `Zahlbar mit Rechnungserhalt`, `Payable upon receipt`, `Payable within 14 days` – daraus wird das Fälligkeitsdatum berechnet |
 | Projekt / Vertrag | `Projekt:`/`Project:` und `Grundlage:`/`Contract:`/`Agreement:` |
 
-**Pflicht ist die USt-IdNr. des Rechnungsstellers** im Briefkopf (Regel BR-CO-26). Fehlt sie, wird keine PDF erzeugt.
+Im Briefkopf muss die **USt-IdNr. oder die Steuernummer** des Rechnungsstellers stehen (§ 14 Abs. 4 Nr. 2 UStG). Ohne USt-IdNr. trägt das Skript die Steuernummer zusätzlich als Verkäuferkennung (BT-29) ein, damit die Regel BR-CO-26 erfüllt ist. Bei Reverse Charge und innergemeinschaftlicher Lieferung ist die USt-IdNr. Pflicht.
 
 Gerundete Mengen (z. B. `0,87` Stunden bei 52 Minuten) werden erkannt: Das Skript leitet die genaue Menge aus Betrag und Einzelpreis her, damit Menge × Preis im XML exakt den Positionsbetrag ergibt, und gibt dazu einen Hinweis aus.
 
@@ -161,7 +161,8 @@ Besonderheiten:
 Das Skript erzeugt **keine PDF**, wenn
 
 - Rechnungsnummer, Rechnungsdatum, Absenderzeile, Empfänger oder Positionstabelle nicht erkannt werden,
-- die USt-IdNr. des Rechnungsstellers fehlt oder ein ungültiges Format hat,
+- weder USt-IdNr. noch Steuernummer des Rechnungsstellers im Briefkopf stehen,
+- die USt-IdNr. ein ungültiges Format hat oder bei Reverse Charge bzw. innergemeinschaftlicher Lieferung fehlt,
 - die Summen im Dokument nicht zur Berechnung passen,
 - Menge × Einzelpreis nicht den Positionsbetrag ergibt (außer bei erkennbarer Rundung),
 - die IBAN-Prüfsumme falsch ist,

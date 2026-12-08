@@ -7,7 +7,8 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from lxml import etree
 
-from .constants import (COUNTRIES, EU_COUNTRIES, NOT_TAXABLE, PLZ_RE, TAX_EXEMPTIONS, UNITS, VAT_ID_RE, W_NS)
+from .constants import (COUNTRIES, EU_COUNTRIES, NOT_TAXABLE, PLZ_RE, TAX_EXEMPTIONS, UNITS, VAT_ID_RE,
+                        W_NS)
 from .errors import InvoiceError
 from .values import CENT, detect_currency, iban_ok, parse_amount, parse_date, parse_period
 
@@ -38,9 +39,28 @@ def docx_paragraphs(path: str):
     with zipfile.ZipFile(path) as z:
         body = paras(z.read("word/document.xml"))
         head = []
-        for name in sorted(n for n in z.namelist() if re.match(r"word/header\d*\.xml", n)):
+        for name in sorted(n for n in z.namelist() if re.match(r"word/(header|footer)\d*\.xml", n)):
             head += [t for t in paras(z.read(name)) if t and t not in head]
     return body, head
+
+
+def table_labels(doc) -> dict:
+    """Tabellen mit Beschriftungen in einer Zeile und Werten in der Zeile darunter
+    (z. B. 'Rechnungs-Nr. | Rechnungsdatum' / '2026125894 | 8.12.2026') -> {label: wert}."""
+    out = {}
+    for t in doc.tables:
+        rows = [[re.sub(r"\s+", " ", c.text).strip() for c in r.cells] for r in t.rows]
+        for upper, lower in zip(rows, rows[1:]):
+            if len(upper) != len(lower) or not any(lower):
+                continue
+            # Beschriftungszeile: keine Ziffern/Beträge, Wertezeile: mindestens ein Wert mit Ziffer
+            if any(re.search(r"\d", x) for x in upper) or not any(re.search(r"\d", x) for x in lower):
+                continue
+            for label, val in zip(upper, lower):
+                key = label.lower().strip(" :")
+                if key and val and key not in out:
+                    out[key] = val
+    return out
 
 
 def find_labels(lines: list) -> dict:
@@ -65,7 +85,7 @@ def get_label(labels: dict, *pats):
     return None
 
 
-def parse_address(lines: list) -> dict:
+def parse_address(lines: list, warn: list) -> dict:
     """Empfängeradresse: Name, [Zusatz], Straße, 'PLZ Ort' bzw. 'Ort, …, POSTCODE' bzw. 'Ort', [Land]."""
     lines = [re.sub(r"\s+", " ", t).strip() for t in lines if t and t.strip()]
     if len(lines) < 2:
@@ -77,15 +97,15 @@ def parse_address(lines: list) -> dict:
     if not rest:
         raise InvoiceError("Empfängeradresse: Ortszeile fehlt.")
     city_line, street = rest[-1], rest[:-1]
-    if m := re.match(PLZ_RE, city_line):
+    if (m := re.match(PLZ_RE, city_line)):                       # 22609 Hamburg / 1010 Wien
         a["BT-53"], a["BT-52"] = m.group(1), m.group(2)
-    elif m := re.match(r"^(.*?)[,\s]+([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})$", city_line):
+    elif (m := re.match(r"^(.*?)[,\s]+([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})$", city_line)):   # London, England, TR11 5TR
         a["BT-53"] = m.group(2)
         parts = [p.strip() for p in m.group(1).split(",") if p.strip()]
         a["BT-52"] = parts[0] if parts else city_line
         if len(parts) > 1:
             a["BT-54"] = ", ".join(parts[1:])
-    elif m := re.match(r"^(.*?\D)\s+(\d{4,6})$", city_line):
+    elif (m := re.match(r"^(.*?\D)\s+(\d{4,6})$", city_line)):   # Istanbul 34000
         a["BT-52"], a["BT-53"] = m.group(1).strip(" ,"), m.group(2)
     else:
         a["BT-52"] = city_line
@@ -105,8 +125,8 @@ def extract_from_docx(path: str) -> dict:
     all_lines = body + [t for t in head if t]
     full = "\n".join(all_lines)
     headtxt = "\n".join(head)
-    labels = find_labels(body)
     doc = Document(path)
+    labels = {**table_labels(doc), **find_labels(body)}
     d: dict = {}
     warn: list = []
 
@@ -114,12 +134,21 @@ def extract_from_docx(path: str) -> dict:
         return [c.text.strip() for c in row.cells]
 
     # --- Kopf: Nummer, Art, Datum -----------------------------------------------------------
-    m = re.search(r"(Rechnung|Gutschrift|Korrekturrechnung|Invoice|Credit\s*Note)\s*"
-                  r"(?:Nr\.?|-?Nummer|-Nr\.?|No\.?|Number|#)\s*[:.]?\s*([A-Za-z0-9][A-Za-z0-9\-/_.]*)", full, re.I)
-    if not m:
-        raise InvoiceError("Rechnungsnummer nicht gefunden (erwartet z. B. 'Rechnung Nr. …' oder 'Invoice No. …').")
-    d["BT-1"] = m.group(2).rstrip(".")
-    d["BT-3"] = 381 if re.match(r"gutschrift|credit", m.group(1), re.I) else 380
+    m = re.search(r"\b(Rechnung|Gutschrift|Korrekturrechnung|Rg\.?|Invoice|Credit\s*Note)"
+                  r"s?\s*-?\s*(?:Nr\.?|Nummer|No\.?|Number|#)\s*[:.]?\s*"
+                  r"(\d[A-Za-z0-9\-/_.]*|[A-Za-z]{1,5}[-/]?\d[A-Za-z0-9\-/_.]*)", full, re.I)
+    number, kind = (m.group(2), m.group(1)) if m else (None, "")
+    if not number:   # Beschriftung und Wert in getrennten Tabellenzeilen
+        for k, v in labels.items():
+            if re.fullmatch(r"(rechnungs|gutschrifts|rg\.?)\s*-?\s*(nr\.?|nummer)|(invoice|credit note)\s*(no\.?|number|#)",
+                            k) and re.search(r"\d", v):
+                number, kind = v.split()[0], k
+                break
+    if not number:
+        raise InvoiceError("Rechnungsnummer nicht gefunden (erwartet z. B. 'Rechnung Nr. …', 'Rechnungsnummer: …' "
+                           "oder 'Invoice No. …').")
+    d["BT-1"] = number.rstrip(".")
+    d["BT-3"] = 381 if re.match(r"gutschrift|credit", kind, re.I) else 380
     inv_date = parse_date(get_label(labels, r"(rechnungsdatum|datum|invoice date|date)") or "")
     if not inv_date:
         for line in all_lines:
@@ -136,19 +165,21 @@ def extract_from_docx(path: str) -> dict:
         raise InvoiceError("Absenderzeile ('Name · Straße · PLZ Ort') nicht gefunden.")
     parts = [p.strip() for p in re.split(r"\s*[·•|]\s*", sender) if p.strip()]
     name = re.sub(r"^(RA|RAin|Rechtsanwalt|Rechtsanwältin)\s+", "", parts[0])
+    if (mm := re.match(r"^([\w\-]+(?:\.[\w\-]+)*\.[a-z]{2,})\s+(.+)$", name, re.I)):   # 'hrrf.de Tim Schröder'
+        seller["BT-28"], name = mm.group(1), mm.group(2)
     seller["BT-27"] = name
     if not re.search(r"\b(GmbH|AG|KG|OHG|UG|e\.\s?K\.|SE|mbB|PartG|GbR|Ltd|Limited|LLP|LLC|Inc|S\.A\.|B\.V\.)\b", name):
         seller["BT-41"] = name                     # Einzelperson: zugleich Ansprechpartner
     if len(parts) >= 3:
         seller["BT-35"] = parts[1]
-        if mm := re.match(PLZ_RE, parts[2]):
+        if (mm := re.match(PLZ_RE, parts[2])):
             seller["BT-38"], seller["BT-37"] = mm.group(1), mm.group(2)
     seller["BT-40"] = "DE"
-    if mm := re.search(r"(?:Telefon|Tel\.?|Phone|Fon)\s*:?\s*(\+?[\d ()/\-]{6,})", headtxt or full):
+    if (mm := re.search(r"(?:Telefon|Tel\.?|Phone|Fon)\s*:?\s*(\+?[\d ()/\-]{6,})", headtxt or full)):
         seller["BT-42"] = re.sub(r"[^\d+]", "", mm.group(1))
-    if mm := re.search(r"[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+", headtxt or full):
+    if (mm := re.search(r"[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+", headtxt or full)):
         seller["BT-34"] = seller["BT-43"] = mm.group(0)
-    if mm := re.search(r"(?:Steuer-?\s*Nr\.?|Steuernummer|Tax\s*(?:ID|No\.?|Number))\s*:?\s*(\d[\d/ ]{5,19}\d)", full, re.I):
+    if (mm := re.search(r"(?:Steuer-?\s*Nr\.?|Steuernummer|Tax\s*(?:ID|No\.?|Number))\s*:?\s*(\d[\d/ ]{5,19}\d)", full, re.I)):
         seller["BT-32"] = mm.group(1).strip()
     for src in (headtxt, full):   # eigene USt-IdNr. zuerst im Briefkopf (im Text kann die des Kunden stehen)
         if (mm := re.search(r"(?i:USt\.?-?\s*Id\.?-?\s*Nr\.?|VAT\s*(?:ID|No\.?|Reg\.?\s*No\.?)|UID)[ \t]*:?[ \t]*"
@@ -160,16 +191,19 @@ def extract_from_docx(path: str) -> dict:
 
     # --- Zahlung ---------------------------------------------------------------------------------
     pay: dict = {}
-    if mm := re.search(r"IBAN\s*:?\s*([A-Z]{2}\d{2}[A-Z0-9 ]{10,32})", full):
+    if (mm := re.search(r"IBAN\s*:?\s*([A-Z]{2}\d{2}[A-Z0-9 ]{10,32})", full)):
         iban = re.sub(r"\s+", "", mm.group(1))
         iban = next((iban[:n] for n in range(len(iban), 14, -1) if iban_ok(iban[:n])), None)
         if not iban:
             raise InvoiceError("IBAN gefunden, aber die Prüfsumme ist ungültig.")
         pay["BT-81"], pay["BT-84"] = 58, iban
-        if mm := re.search(r"(?:BIC|SWIFT)[^:\n]{0,12}:?\s*([A-Z]{6}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b", full):
+        if (mm := re.search(r"(?:BIC|SWIFT)[^:\n]{0,12}:?\s*([A-Z]{6}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b", full)):
             pay["BT-86"] = mm.group(1)
-        if owner := get_label(labels, r"(account name|kontoinhaber(in)?|account holder|empfänger)"):
-            pay["BT-85"] = owner
+        owner = get_label(labels, r"(account name|kontoinhaber(in)?|account holder|empfänger)")
+        if not owner and (mm := re.search(r"(?i:kontoinhaber(?:in)?|account (?:name|holder))\s*:\s*([^•·|\n]+)", full)):
+            owner = mm.group(1)          # z. B. in der Fußzeile: '… • Kontoinhaber: Tim Schröder'
+        if owner:
+            pay["BT-85"] = owner.strip()
     else:
         warn.append("keine IBAN gefunden -> in der Word-Vorlage ergänzen ('IBAN: …')")
     d["BG-16"] = pay
@@ -187,10 +221,10 @@ def extract_from_docx(path: str) -> dict:
     if not addr_lines:                         # sonst: Absätze nach der Absenderzeile
         addr_lines = []
         for t in body[body.index(sender) + 1:][:10]:
-            if re.match(r"^(Rechnung|Invoice|Gutschrift|Credit|Mein Zeichen|Our ref|[A-ZÄÖÜ][^,\d]{1,40},\s*\d)", t):
+            if re.match(r"^(?i:rechnung|invoice|gutschrift|credit|mein zeichen|our ref)|^[A-ZÄÖÜ][^,\d]{1,40},\s*\d", t):
                 break
             addr_lines.append(t)
-    buyer = parse_address(addr_lines)
+    buyer = parse_address(addr_lines, warn)
     # USt-IdNr. des Leistungsempfängers: beschriftete Nummer im Text, die nicht die eigene ist
     bodytxt = "\n".join(body)
     for mm in re.finditer(VAT_ID_RE, bodytxt):
@@ -216,14 +250,14 @@ def extract_from_docx(path: str) -> dict:
     d["BG-7"] = buyer
 
     # --- Projekt / Vertrag ---------------------------------------------------------------------------
-    if v := get_label(labels, r"(projekt|project)"):
+    if (v := get_label(labels, r"(projekt|project)")):
         d["BT-11"] = v
-    if v := get_label(labels, r"(grundlage|basis|vertrag|contract|agreement|vereinbarung)"):
+    if (v := get_label(labels, r"(grundlage|basis|vertrag|contract|agreement|vereinbarung)")):
         d["BT-12"] = v
 
     # --- Positionstabelle --------------------------------------------------------------------------
-    DESC = r"(position|bezeichnung|beschreibung|leistung|description|item|service)"
-    AMT = r"(betrag|gesamt|summe|netto|amount|total|net)"
+    DESC = r"(position|bezeichnung|beschreibung|leistung|artikel|produkt|titel|description|item|service|product)"
+    AMT = r"(betrag|gesamt|summe|netto|amount|total|net|preis$|price$)"
     table = hdr = None
     for t in doc.tables:
         for r in t.rows:
@@ -265,7 +299,7 @@ def extract_from_docx(path: str) -> dict:
             amount = parse_amount(nonempty[-1]) if len(nonempty) > 1 and re.search(r"\d", nonempty[-1]) else Decimal("0")
             if re.search(r"umsatzsteuer|\bust\b|mwst|\bvat\b|value added tax|\btax\b", label, re.I):
                 totals["vat"] = amount
-                if mm := re.search(r"(\d{1,2}(?:[,.]\d+)?)\s*%", label):
+                if (mm := re.search(r"(\d{1,2}(?:[,.]\d+)?)\s*%", label)):
                     rate = parse_amount(mm.group(1))
             elif re.search(r"zwischensumme|netto|sub-?total|\bnet\b|^summe$", label, re.I):
                 totals["net"] = amount
@@ -361,6 +395,22 @@ def extract_from_docx(path: str) -> dict:
         if key in totals and totals[key] != calc:
             raise InvoiceError(f"Summenprüfung fehlgeschlagen: Dokument {key} = {totals[key]}, berechnet = {calc}.")
 
+    # --- Leistungsdatum: 'Leistungsdatum entspricht Rechnungsdatum' bzw. 'Leistungsdatum: …' ------------
+    if any(re.search(r"(leistungs|liefer)datum (entspricht|ist|=) (dem )?rechnungsdatum|"
+                     r"date of (supply|service|delivery) (equals|is|corresponds to) (the )?invoice date", t, re.I)
+           for t in body):
+        d["BT-72"] = inv_date
+    elif (dd := parse_date(get_label(labels, r"(leistungsdatum|lieferdatum|date of (supply|service|delivery))") or "")):
+        d["BT-72"] = dd
+    if "BT-72" in d:
+        # Mit ausdrücklichem Leistungsdatum keine Zeiträume aus Positionstexten ableiten
+        # (z. B. Buchtitel 'GEAS-Reform … (Oktober 2026)' ist kein Leistungszeitraum).
+        for line in d["BG-25"]:
+            line.pop("BT-134", None)
+            line.pop("BT-135", None)
+        for p in positions:
+            p["period"] = None
+
     # --- Leistungszeitraum: Angabe 'Leistungszeitraum:'/'Service Period:', sonst aus den Positionen ------
     period = parse_period(get_label(labels, r"(leistungszeitraum|abrechnungszeitraum|zeitraum|service period|"
                                           r"period of service|billing period|period)") or "", inv_date.year)
@@ -372,12 +422,15 @@ def extract_from_docx(path: str) -> dict:
         d["BG-14"] = {"BT-73": period[0], "BT-74": period[1]}
 
     # --- Zahlungsbedingungen -------------------------------------------------------------------------
-    term = next((t for t in body if re.search(r"zahlbar|fällig|zahlungsziel|payable|payment due|due date|"
-                                              r"payment terms|due upon|due on", t, re.I)), None)
+    TERM = (r"zahlbar|fällig|zahlungsziel|überweisen|payable|payment due|due date|payment terms|due upon|due on|"
+            r"please (?:transfer|pay)")
+    term = next((t for t in body if re.search(TERM, t, re.I)), None)
     if term:
-        sentence = next((x for x in re.split(r"(?<=[.!?])\s+", term)
-                         if re.search(r"zahlbar|fällig|zahlungsziel|payable|payment|due", x, re.I)), term)
-        txt = re.sub(r"\s+(?:auf das|to)\b.*$", "", sentence).strip().rstrip(".: ")
+        sentence = next((x for x in re.split(r"(?<=[.!?])\s+", term) if re.search(TERM, x, re.I)), term)
+        txt = sentence.strip()
+        if re.match(r"(zahlbar|payable)", txt, re.I):   # 'Zahlbar … auf das Konto …' -> nur die Frist
+            txt = re.sub(r"\s+(?:auf das|to)\b.*$", "", txt)
+        txt = txt.rstrip(".: ")
         d["BT-20"] = txt
         if (mm := re.search(r"(?:innerhalb von|binnen|within)\s*(\d+)\s*(?:Tagen|days)|(\d+)\s*(?:Tage|days)\s*(?:netto|net)",
                             term, re.I)):
@@ -385,7 +438,7 @@ def extract_from_docx(path: str) -> dict:
         elif re.search(r"mit rechnungserhalt|bei erhalt|nach erhalt|sofort|upon receipt|on receipt|immediately",
                        term, re.I):
             d["BT-9"] = inv_date
-        elif dd := parse_date(term):
+        elif (dd := parse_date(term)):
             d["BT-9"] = dd
     else:
         warn.append("keine Zahlungsbedingung gefunden -> in der Word-Vorlage ergänzen "
