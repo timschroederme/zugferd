@@ -287,8 +287,17 @@ def extract_from_docx(path: str) -> dict:
              r"sub-?total|total|net\b|vat|value added tax|tax|grand total|amount due|balance due|plus)")
     positions, totals, rate, currencies = [], {}, None, set()
     in_totals = False
-    for r in rows[start:]:
-        c = cells(r)
+    def split_lines(c):
+        """Eine Tabellenzeile mit mehreren Positionen untereinander (Absatzumbrüche in den Zellen, z. B.
+        Artikel + 'Buchhandelsrabatt') in einzelne Zeilen aufteilen. Maßgeblich ist die Betragsspalte."""
+        parts = [[x.strip() for x in cell.split("\n") if x.strip()] for cell in c]
+        k = len(parts[c_amt]) if c_amt is not None and c_amt < len(parts) else 1
+        if k < 2 or any(len(p) not in (0, 1, k) for p in parts):
+            return [c]
+        return [[p[j] if len(p) == k else (p[0] if len(p) == 1 and j == 0 else "") for p in parts]
+                for j in range(k)]
+
+    for c in (sub for r in rows[start:] for sub in split_lines(cells(r))):
         nonempty = [x for x in c if x]
         if not nonempty:
             continue
@@ -336,6 +345,10 @@ def extract_from_docx(path: str) -> dict:
             warn.append(f"Position '{label}': Menge im Dokument gerundet ({qty}); im XML wird {fixed} verwendet, "
                         f"damit Menge x Preis = {amount} ergibt.")
             qty = fixed
+        if price < 0:
+            # Negativer Einzelpreis (z. B. Rabattzeile) ist nach EN 16931 unzulässig (Regel BR-27):
+            # stattdessen negative Menge mit positivem Preis; der Positionsbetrag bleibt gleich.
+            price, qty = -price, -qty
         desc = re.sub(r"\s+", " ", c[c_desc] if c_desc is not None else label).strip()
         positions.append({"desc": desc, "qty": qty, "unit": unit, "price": price, "net": amount,
                           "period": parse_period(desc, inv_date.year)})

@@ -2,9 +2,10 @@
 
 import re
 from datetime import date, datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from .constants import CURRENCIES, MONTH_NAMES
+from .errors import InvoiceError
 
 
 CENT = Decimal("0.01")
@@ -51,9 +52,12 @@ def parse_amount(s: str) -> Decimal:
         t = t.replace(",", ".")
     elif "." in t and re.fullmatch(r"\d{1,3}(?:\.\d{3})+", t):
         t = t.replace(".", "")                         # 3.000 = dreitausend
-    if not t:
-        raise ValueError(f"Kein Betrag in {s!r}")
-    return -Decimal(t) if neg else Decimal(t)
+    try:
+        if not t:
+            raise InvalidOperation
+        return -Decimal(t) if neg else Decimal(t)
+    except InvalidOperation:
+        raise InvoiceError(f"Betrag nicht lesbar: {s.strip()!r}") from None
 
 
 def detect_currency(s: str):

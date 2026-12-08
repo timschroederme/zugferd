@@ -29,7 +29,7 @@ def soffice_candidates():
         return []
 
     out = []
-    for name in ("soffice", "libreoffice"):
+    for name in ("soffice", "libreoffice"):                       # PATH
         out += add(shutil.which(name))
     if sys.platform == "darwin":
         apps = ["/Applications/LibreOffice.app", os.path.expanduser("~/Applications/LibreOffice.app")]
@@ -80,7 +80,7 @@ def find_soffice(explicit: str = None) -> str:
         try:
             res = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60)
             if res.returncode == 0 and "LibreOffice" in (res.stdout + res.stderr):
-                # print("LibreOffice:", exe, "|", (res.stdout.strip().splitlines() or [""])[0][:60])
+                print("LibreOffice:", exe, "|", (res.stdout.strip().splitlines() or [""])[0][:60])
                 return exe
         except (OSError, subprocess.SubprocessError):
             continue
@@ -88,6 +88,28 @@ def find_soffice(explicit: str = None) -> str:
         raise InvoiceError("LibreOffice gefunden, aber nicht lauffähig: " + ", ".join(tried))
     raise InvoiceError("Keine LibreOffice-Installation gefunden. Bitte LibreOffice installieren "
              "(https://de.libreoffice.org/download/) – auf dem Mac auch per 'brew install --cask libreoffice'.")
+
+
+TBLPR_ORDER = ["tblStyle", "tblpPr", "tblOverlap", "bidiVisual", "tblStyleRowBandSize", "tblStyleColBandSize",
+               "tblW", "jc", "tblCellSpacing", "tblInd", "tblBorders", "shd", "tblLayout", "tblCellMar", "tblLook",
+               "tblCaption", "tblDescription"]
+
+
+def tblpr_child(tblPr, name: str):
+    """Kindelement von w:tblPr holen bzw. an der vom Word-Schema verlangten Stelle anlegen."""
+    w = "{%s}" % W_NS
+    el = tblPr.find(w + name)
+    if el is not None:
+        return el
+    el = etree.Element(w + name)
+    rank = TBLPR_ORDER.index(name)
+    for i, child in enumerate(tblPr):
+        local = etree.QName(child).localname
+        if local in TBLPR_ORDER and TBLPR_ORDER.index(local) > rank:
+            tblPr.insert(i, el)
+            return el
+    tblPr.append(el)
+    return el
 
 
 def inline_floating_tables(docx_in: str, docx_out: str, shift_twips: int = 0, guide: bool = False):
@@ -99,7 +121,7 @@ def inline_floating_tables(docx_in: str, docx_out: str, shift_twips: int = 0, gu
     eingestellten Absatzabstand darunter.
     guide=True: erste Tabelle bekommt eine Hilfslinie oben (nur für die Messung der Oberkante).
     Rückgabe: (Anzahl umgewandelter Tabellen, Soll-Oberkante der ersten Tabelle in pt ab Seitenrand,
-    Breite der ersten Tabelle in pt)."""
+    Breite der ersten Tabelle in pt, Höhe der Leerzeile davor in Twips ohne Korrektur)."""
     w = "{%s}" % W_NS
     with zipfile.ZipFile(docx_in) as zin:
         root = etree.fromstring(zin.read("word/document.xml"))
@@ -110,7 +132,7 @@ def inline_floating_tables(docx_in: str, docx_out: str, shift_twips: int = 0, gu
         mar = sect.find(w + "pgMar") if sect is not None else None
         top = int(mar.get(w + "top", "1417")) if mar is not None else 1417
         left = int(mar.get(w + "left", "1417")) if mar is not None else 1417
-        changed, leading, target, width = 0, [], None, None
+        changed, leading, target, width, room = 0, [], None, None, None
         for el in list(body):
             if el.tag == w + "p":
                 if "".join(el.itertext()).strip() or el.find(".//" + w + "drawing") is not None \
@@ -131,19 +153,16 @@ def inline_floating_tables(docx_in: str, docx_out: str, shift_twips: int = 0, gu
                 if (ov := tblPr.find(w + tag)) is not None:
                     tblPr.remove(ov)
             if x > 0:
-                ind = tblPr.find(w + "tblInd")
-                if ind is None:
-                    ind = etree.SubElement(tblPr, w + "tblInd")
+                ind = tblpr_child(tblPr, "tblInd")
                 ind.set(w + "w", str(x))
                 ind.set(w + "type", "dxa")
             if target is None:
+                room = y + shift_twips                        # Abstand Textbeginn -> Tabellenoberkante (Twips)
                 target = (int(pos.get(w + "tblpY")) + (top if pos.get(w + "vertAnchor") == "margin" else 0)) / 20
                 tw = tblPr.find(w + "tblW")
                 width = int(tw.get(w + "w", "0")) / 20 if tw is not None and tw.get(w + "type") == "dxa" else None
-                if guide:
-                    b = tblPr.find(w + "tblBorders")
-                    if b is None:
-                        b = etree.SubElement(tblPr, w + "tblBorders")
+                if guide:                                   # Hilfslinie an der Tabellenoberkante
+                    b = tblpr_child(tblPr, "tblBorders")
                     for old in b.findall(w + "top"):
                         b.remove(old)
                     t_ = etree.Element(w + "top")
@@ -167,13 +186,23 @@ def inline_floating_tables(docx_in: str, docx_out: str, shift_twips: int = 0, gu
                     sp.set(w + k, v)
             leading = []
             changed += 1
+        if changed:
+            # Leere Absätze direkt nach dem Adressfeld: Word setzt sie unter das schwebende Adressfeld, lässt
+            # ihren Abstand davor aber weg (verglichen mit Word-PDFs). Im Textfluss ebenso behandeln, sonst
+            # rutscht alles Folgende um diesen Abstand nach unten.
+            for p in leading:
+                sp = p.find(w + "pPr/" + w + "spacing")
+                if sp is not None and sp.get(w + "before") not in (None, "0"):
+                    sp.set(w + "before", "0")
+                    sp.attrib.pop(w + "beforeLines", None)
+                    sp.attrib.pop(w + "beforeAutospacing", None)
         with zipfile.ZipFile(docx_out, "w", zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
                 data = zin.read(item.filename)
                 if item.filename == "word/document.xml" and changed:
                     data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
                 zout.writestr(item, data)
-    return changed, target, width
+    return changed, target, width, room
 
 
 def guide_line_top(pdf_path: str, target: float, width: float):
@@ -212,7 +241,7 @@ def guide_line_top(pdf_path: str, target: float, width: float):
 
         def best_line(cands):
             rows = {}
-            for y, l, r in cands:  # Teilstücke gleicher Höhe zusammenfassen
+            for y, l, r in cands:                         # Teilstücke gleicher Höhe zusammenfassen
                 key = next((k for k in rows if abs(k - y) <= 0.6), y)
                 rows.setdefault(key, []).append((l, r))
             fits = [(y, max(r for _, r in p) - min(l for l, _ in p)) for y, p in rows.items()]
@@ -259,20 +288,27 @@ def docx_to_pdfa3(docx_path: str, pdf_out: str, soffice: str = None) -> None:
         for d_ in dirs.values():
             os.makedirs(d_)
         probe = os.path.join(dirs["mess"], name)
-        changed, target, width = inline_floating_tables(docx_path, probe, guide=True)
+        changed, target, width, room = inline_floating_tables(docx_path, probe, guide=True)
         if not changed:
             shutil.move(soffice_convert(soffice, docx_path, tmp), pdf_out)
             return
+        print("Adressfeld (schwebende Tabelle) wird für LibreOffice in den Textfluss übernommen ...")
         actual, why = guide_line_top(soffice_convert(soffice, probe, dirs["mess"]), target, width)
         shift = 0
-        '''
         if actual is None:
             print(f"  Hinweis: Position des Adressfelds konnte nicht nachgemessen werden: {why}.\n"
                   "  Das Adressfeld kann deshalb gegenüber Word etwas verschoben sein.")
         else:
             shift = round((actual - target) * 20)             # pt -> Twips
+            if room - shift < 20:
+                # LibreOffice beginnt den Textbereich (z. B. wegen eines hohen Briefkopfs) erst unterhalb der
+                # Soll-Höhe des Adressfelds: im Textfluss nicht erreichbar. Dann das Adressfeld schwebend lassen –
+                # Text darüber ist in diesem Fall ohnehin ausgeschlossen.
+                print(f"  Adressfeld bleibt an fester Position (Textbereich beginnt bei LibreOffice "
+                      f"{(room - shift) / -20 if room < shift else 0:.1f} pt unterhalb der Soll-Höhe).")
+                shutil.move(soffice_convert(soffice, docx_path, dirs["final"]), pdf_out)
+                return
             print(f"  Adressfeld auf Word-Position ausgerichtet (Korrektur {actual - target:+.1f} pt).")
-        '''
         final = os.path.join(dirs["final"], name)
         inline_floating_tables(docx_path, final, shift)
         shutil.move(soffice_convert(soffice, final, dirs["final"]), pdf_out)
@@ -289,9 +325,7 @@ def warn_font_substitution(docx_path: str, pdf_path: str) -> None:
                 embedded.add(norm(base.split("+", 1)[-1].split(",")[0].split("-")[0]))
     missing = [f for f in sorted(docx_fonts(docx_path))
                if not any(e.startswith(norm(f)) or norm(f).startswith(e) for e in embedded if e)]
-    '''
     if missing:
         print("WARNUNG: Diese Schriften aus dem Word-Dokument wurden im PDF ersetzt: " + ", ".join(missing)
               + ".\n         Das Layout (Zeilenumbrüche, Abstände) kann deshalb von Word abweichen. "
               "Abhilfe: Schrift auf diesem Rechner installieren.")
-    '''
