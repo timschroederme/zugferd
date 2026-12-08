@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+
+import os, sys
+
+_venv = os.path.join(os.path.dirname(os.path.realpath(__file__)), ".venv")
+if os.path.isdir(_venv) and os.path.realpath(sys.prefix) != os.path.realpath(_venv):
+    _py = os.path.join(_venv, "bin", "python")
+    os.execv(_py, [_py, *sys.argv])
+
 """
 ZUGFeRD-/Factur-X-Hybridrechnung aus einer Word-Rechnung erzeugen.
 
