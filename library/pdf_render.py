@@ -292,7 +292,7 @@ def docx_to_pdfa3(docx_path: str, pdf_out: str, soffice: str = None) -> None:
         if not changed:
             shutil.move(soffice_convert(soffice, docx_path, tmp), pdf_out)
             return
-        print("Adressfeld (schwebende Tabelle) wird für LibreOffice in den Textfluss übernommen ...")
+        # print("Adressfeld (schwebende Tabelle) wird für LibreOffice in den Textfluss übernommen ...")
         actual, why = guide_line_top(soffice_convert(soffice, probe, dirs["mess"]), target, width)
         shift = 0
         if actual is None:
@@ -304,11 +304,11 @@ def docx_to_pdfa3(docx_path: str, pdf_out: str, soffice: str = None) -> None:
                 # LibreOffice beginnt den Textbereich (z. B. wegen eines hohen Briefkopfs) erst unterhalb der
                 # Soll-Höhe des Adressfelds: im Textfluss nicht erreichbar. Dann das Adressfeld schwebend lassen –
                 # Text darüber ist in diesem Fall ohnehin ausgeschlossen.
-                print(f"  Adressfeld bleibt an fester Position (Textbereich beginnt bei LibreOffice "
-                      f"{(room - shift) / -20 if room < shift else 0:.1f} pt unterhalb der Soll-Höhe).")
+                # print(f"  Adressfeld bleibt an fester Position (Textbereich beginnt bei LibreOffice "
+                #       f"{(room - shift) / -20 if room < shift else 0:.1f} pt unterhalb der Soll-Höhe).")
                 shutil.move(soffice_convert(soffice, docx_path, dirs["final"]), pdf_out)
                 return
-            print(f"  Adressfeld auf Word-Position ausgerichtet (Korrektur {actual - target:+.1f} pt).")
+            # print(f"  Adressfeld auf Word-Position ausgerichtet (Korrektur {actual - target:+.1f} pt).")
         final = os.path.join(dirs["final"], name)
         inline_floating_tables(docx_path, final, shift)
         shutil.move(soffice_convert(soffice, final, dirs["final"]), pdf_out)
